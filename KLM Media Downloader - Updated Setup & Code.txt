@@ -1,0 +1,838 @@
+KLM Media Downloader - Termux Setup & Code (Updated)
+
+=========================================
+ഘട്ടം 1: സ്റ്റോറേജ് പെർമിഷനും പാക്കേജുകളും ഇൻസ്റ്റാൾ ചെയ്യുക
+=========================================
+Termux ഓപ്പൺ ചെയ്ത് താഴെ കാണുന്ന കമാൻഡുകൾ പേസ്റ്റ് ചെയ്ത് Enter അമർത്തുക:
+
+termux-setup-storage
+pkg update -y && pkg upgrade -y
+pkg install python ffmpeg -y
+pip install flask yt-dlp
+
+
+=========================================
+ഘട്ടം 2: പ്രോജക്ട് ഫോൾഡറും കോഡുകളും നിർമ്മിക്കുക
+=========================================
+താഴെ കാണുന്ന മുഴുവൻ കമാൻഡും ഒന്നിച്ച് കോപ്പി ചെയ്ത് Termux-ൽ പേസ്റ്റ് ചെയ്ത് Enter അമർത്തുക:
+
+mkdir -p ~/klm-downloader/templates && cd ~/klm-downloader
+
+cat << 'EOF' > app.py
+import os
+import re
+import glob
+import json
+import uuid
+import shutil
+import zipfile
+import tempfile
+import threading
+import urllib.request
+import urllib.parse
+from datetime import datetime
+from flask import Flask, render_template, request, jsonify, send_file, after_this_request
+import yt_dlp
+
+app = Flask(__name__)
+TEMP_DIR = os.path.join(tempfile.gettempdir(), "klm_temp")
+os.makedirs(TEMP_DIR, exist_ok=True)
+
+tasks = {}
+
+def clean_filename(name):
+    if not name:
+        return ""
+    cleaned = re.sub(r'#\S+', '', name)
+    cleaned = re.sub(r'[\\/*?:"<>|\n\r\t]', ' ', cleaned)
+    cleaned = re.sub(r'\s+', ' ', cleaned).strip(' ._')
+    return cleaned[:80]
+
+def decode_ig_url(raw_u):
+    u = raw_u.replace('&amp;', '&')
+    if '\\u' in u or '\\/' in u:
+        try:
+            u = u.encode('utf-8').decode('unicode_escape')
+        except Exception:
+            u = u.replace('\\/', '/')
+    return u
+
+def get_best_from_srcset(srcset_str):
+    best_url = ""
+    best_w = -1
+    for part in srcset_str.split(','):
+        tokens = part.strip().split()
+        if not tokens:
+            continue
+        u = decode_ig_url(tokens[0])
+        w = 0
+        if len(tokens) > 1 and tokens[1].endswith('w'):
+            try:
+                w = int(tokens[1][:-1])
+            except ValueError:
+                w = 0
+        if w > best_w:
+            best_w = w
+            best_url = u
+    return best_url
+
+def fetch_ig_embed_info(url):
+    m = re.search(r'instagram\.com/(?:p|tv|reel|reels)/([^/?#&]+)', url)
+    if not m:
+        raise Exception("ശരിയായ Instagram പോസ്റ്റ് ലിങ്ക് അല്ല.")
+    shortcode = m.group(1)
+
+    headers = {
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
+        'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8',
+        'Accept-Language': 'en-US,en;q=0.9',
+        'Sec-Fetch-Site': 'none',
+        'Sec-Fetch-Mode': 'navigate'
+    }
+
+    media_urls = []
+    title = f"Instagram_{shortcode}"
+
+    # രീതി 1: Embed Page-ലെ Carousel & Full-Size srcset പരിശോധിക്കുന്നു
+    for suffix in ["/embed/captioned/", "/embed/"]:
+        if media_urls:
+            break
+        try:
+            embed_url = f"https://www.instagram.com/p/{shortcode}{suffix}"
+            req = urllib.request.Request(embed_url, headers=headers)
+            html = urllib.request.urlopen(req, timeout=15).read().decode('utf-8', errors='ignore')
+
+            sidecar_match = re.search(r'"edge_sidecar_to_children"\s*:\s*\{"edges"\s*:\s*(\[.*?\])\s*\}', html)
+            if sidecar_match:
+                edges = json.loads(sidecar_match.group(1))
+                for edge in edges:
+                    node = edge.get('node', {})
+                    if node.get('is_video') and node.get('video_url'):
+                        media_urls.append({'url': decode_ig_url(node['video_url']), 'is_video': True})
+                    elif node.get('display_url'):
+                        media_urls.append({'url': decode_ig_url(node['display_url']), 'is_video': False})
+
+            if not media_urls:
+                for img_tag in re.findall(r'<img[^>]+>', html):
+                    if 'EmbeddedMediaImage' in img_tag:
+                        srcset_m = re.search(r'srcset="([^"]+)"', img_tag)
+                        u = get_best_from_srcset(srcset_m.group(1)) if srcset_m else ""
+                        if not u:
+                            src_m = re.search(r'src="([^"]+)"', img_tag)
+                            u = decode_ig_url(src_m.group(1)) if src_m else ""
+                        if u and u not in [x['url'] for x in media_urls]:
+                            media_urls.append({'url': u, 'is_video': False})
+
+            if not media_urls:
+                for raw_u in re.findall(r'"display_url"\s*:\s*"([^"]+)"', html):
+                    u = decode_ig_url(raw_u)
+                    if u not in [x['url'] for x in media_urls]:
+                        media_urls.append({'url': u, 'is_video': False})
+
+            cap_match = re.search(r'<div class="Caption"[^>]*>(.*?)</div>', html, re.S)
+            if cap_match:
+                cap_txt = re.sub(r'<[^>]+>', ' ', cap_match.group(1))
+                cap_txt = re.sub(r'\s+', ' ', cap_txt).strip()
+                if cap_txt:
+                    title = cap_txt
+        except Exception:
+            pass
+
+    # രീതി 2: Instagram Public GraphQL API വഴി ഒറിജിനൽ display_url എടുക്കുന്നു
+    if not media_urls:
+        try:
+            variables = json.dumps({"shortcode": shortcode})
+            gql_url = f"https://www.instagram.com/graphql/query/?query_hash=b3055c01b4b222b8a47dc12b090e4e64&variables={urllib.parse.quote(variables)}"
+            gql_headers = dict(headers)
+            gql_headers['X-Requested-With'] = 'XMLHttpRequest'
+            req = urllib.request.Request(gql_url, headers=gql_headers)
+            gql_data = json.loads(urllib.request.urlopen(req, timeout=15).read().decode('utf-8'))
+            media = gql_data.get('data', {}).get('shortcode_media', {})
+            if media:
+                edges = media.get('edge_sidecar_to_children', {}).get('edges', [])
+                if edges:
+                    for edge in edges:
+                        node = edge.get('node', {})
+                        if node.get('is_video') and node.get('video_url'):
+                            media_urls.append({'url': node['video_url'], 'is_video': True})
+                        elif node.get('display_url'):
+                            media_urls.append({'url': node['display_url'], 'is_video': False})
+                elif media.get('is_video') and media.get('video_url'):
+                    media_urls.append({'url': media['video_url'], 'is_video': True})
+                elif media.get('display_url'):
+                    media_urls.append({'url': media['display_url'], 'is_video': False})
+        except Exception:
+            pass
+
+    # രീതി 3: Instagram Direct Media Redirect (?size=l - Uncropped Full Resolution)
+    if not media_urls:
+        try:
+            direct_media_url = f"https://www.instagram.com/p/{shortcode}/media/?size=l"
+            req = urllib.request.Request(direct_media_url, headers=headers)
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                final_cdn_url = resp.geturl()
+                ctype = resp.headers.get('Content-Type', '')
+                if 'image' in ctype and 'login' not in final_cdn_url:
+                    media_urls.append({'url': final_cdn_url, 'is_video': False})
+        except Exception:
+            pass
+
+    # രീതി 4: അവസാന ആശ്രയമായി og:image (ചെറുതായി ക്രോപ്പ് ആകാൻ സാധ്യതയുണ്ട്)
+    if not media_urls:
+        try:
+            post_url = f"https://www.instagram.com/p/{shortcode}/"
+            req = urllib.request.Request(post_url, headers=headers)
+            html = urllib.request.urlopen(req, timeout=15).read().decode('utf-8', errors='ignore')
+            og_m = re.search(r'<meta[^>]+property="og:image"[^>]+content="([^"]+)"', html)
+            if not og_m:
+                og_m = re.search(r'<meta[^>]+content="([^"]+)"[^>]+property="og:image"', html)
+            if og_m:
+                media_urls.append({'url': decode_ig_url(og_m.group(1)), 'is_video': False})
+        except Exception:
+            pass
+
+    if not media_urls:
+        raise Exception("ഫോട്ടോ എടുക്കാൻ സാധിച്ചില്ല (ഈ അക്കൗണ്ട് Private ആകാം അല്ലെങ്കിൽ Instagram ബ്ലോക്ക് ചെയ്തിരിക്കാം).")
+
+    items = []
+    for idx, item in enumerate(media_urls, start=1):
+        items.append({
+            'index': idx,
+            'title': f"{'🎬 വീഡിയോ' if item['is_video'] else '📸 ഫോട്ടോ'} {idx}",
+            'url': item['url'],
+            'is_video': item['is_video']
+        })
+
+    return {
+        'title': (clean_filename(title) or f"Instagram_{shortcode}")[:120],
+        'thumbnail': media_urls[0]['url'],
+        'resolutions': ['Original Quality'],
+        'is_playlist': len(items) > 1,
+        'is_photo_post': True,
+        'playlist_count': len(items),
+        'playlist_items': items,
+        'direct_media': items
+    }
+
+@app.route('/')
+def home():
+    return render_template('index.html')
+
+@app.route('/api/info', methods=['POST'])
+def get_info():
+    url = request.json.get('url', '').strip()
+    if not url:
+        return jsonify({'error': 'URL നൽകുക'}), 400
+    try:
+        ydl_opts = {'quiet': True, 'no_warnings': True, 'extract_flat': 'in_playlist'}
+        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+            info = ydl.extract_info(url, download=False)
+            
+            is_playlist = info.get('_type') == 'playlist' or 'entries' in info
+            entries = list(info.get('entries', [])) if is_playlist else []
+            
+            playlist_items = []
+            for idx, entry in enumerate(entries, start=1):
+                if not entry:
+                    continue
+                vid_id = entry.get('id') or ''
+                vid_url = entry.get('url') or ''
+                if not str(vid_url).startswith('http'):
+                    vid_url = f"https://www.youtube.com/watch?v={vid_id}" if vid_id else ""
+                if vid_url:
+                    playlist_items.append({
+                        'index': idx,
+                        'title': entry.get('title') or f"Video {idx}",
+                        'url': vid_url
+                    })
+
+            sample_info = info
+            if is_playlist and playlist_items:
+                with yt_dlp.YoutubeDL({'quiet': True, 'no_warnings': True}) as ydl2:
+                    sample_info = ydl2.extract_info(playlist_items[0]['url'], download=False)
+
+            formats = sample_info.get('formats', [])
+            heights = sorted(list({f.get('height') for f in formats if f.get('height') and f.get('vcodec') != 'none'}), reverse=True)
+            resolutions = [f"{h}p" for h in heights] if heights else ["2160p", "1440p", "1080p", "720p", "Best Available"]
+            
+            title = info.get('title') or sample_info.get('title') or 'Media File'
+            thumb = info.get('thumbnail') or sample_info.get('thumbnail') or ''
+            if not thumb and info.get('thumbnails'):
+                thumb = info['thumbnails'][-1].get('url', '')
+
+            return jsonify({
+                'title': title[:120],
+                'thumbnail': thumb,
+                'resolutions': resolutions,
+                'is_playlist': is_playlist,
+                'is_photo_post': False,
+                'playlist_count': len(playlist_items),
+                'playlist_items': playlist_items
+            })
+    except Exception as e:
+        if 'instagram.com' in url:
+            try:
+                ig_data = fetch_ig_embed_info(url)
+                return jsonify(ig_data)
+            except Exception as ig_err:
+                return jsonify({'error': str(ig_err)}), 500
+        return jsonify({'error': str(e)}), 500
+
+def run_download_task(task_id, url, mode, fmt, quality, download_playlist, selected_items, playlist_title, is_photo_post):
+    task_dir = os.path.join(TEMP_DIR, task_id)
+    os.makedirs(task_dir, exist_ok=True)
+    try:
+        tasks[task_id]['status_text'] = 'വിവരങ്ങൾ പരിശോധിക്കുന്നു...'
+
+        if is_photo_post:
+            p_title = clean_filename(playlist_title) or datetime.now().strftime("IG_Post_%Y-%m-%d_%H-%M")
+            items_to_dl = selected_items
+            if not items_to_dl:
+                ig_info = fetch_ig_embed_info(url)
+                items_to_dl = ig_info['direct_media']
+
+            total = len(items_to_dl)
+            downloaded_files = []
+            headers = {'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'}
+
+            for idx, item in enumerate(items_to_dl, start=1):
+                tasks[task_id]['percent'] = round(((idx - 1) / max(total, 1)) * 90, 1)
+                tasks[task_id]['status_text'] = f"ഡൗൺലോഡ് ചെയ്യുന്നു ({idx}/{total})..."
+                ext = '.mp4' if item.get('is_video') else '.jpg'
+                fname = f"{idx:02d}_{p_title}{ext}" if total > 1 else f"{p_title}{ext}"
+                fpath = os.path.join(task_dir, fname)
+
+                req = urllib.request.Request(item['url'], headers=headers)
+                with urllib.request.urlopen(req, timeout=20) as resp, open(fpath, 'wb') as out_f:
+                    shutil.copyfileobj(resp, out_f)
+                downloaded_files.append(fpath)
+
+            if len(downloaded_files) == 1:
+                final_file = downloaded_files[0]
+                final_name = os.path.basename(final_file)
+            else:
+                tasks[task_id]['status_text'] = 'ZIP ഫയലാക്കുന്നു...'
+                final_name = f"{p_title}.zip"
+                final_file = os.path.join(task_dir, final_name)
+                with zipfile.ZipFile(final_file, 'w', zipfile.ZIP_STORED) as zf:
+                    for fpath in downloaded_files:
+                        zf.write(fpath, arcname=os.path.basename(fpath))
+                for fpath in downloaded_files:
+                    os.remove(fpath)
+
+        elif download_playlist:
+            p_title = clean_filename(playlist_title) or datetime.now().strftime("KLM_Playlist_%Y-%m-%d")
+            playlist_folder = os.path.join(task_dir, p_title)
+            os.makedirs(playlist_folder, exist_ok=True)
+            total_items = len(selected_items)
+            if total_items == 0:
+                tasks[task_id]['state'] = 'error'
+                tasks[task_id]['error'] = 'ഒരു വീഡിയോ പോലും തിരഞ്ഞെടുത്തിട്ടില്ല!'
+                return
+
+            for loop_idx, item in enumerate(selected_items, start=1):
+                item_url = item.get('url')
+                orig_idx = item.get('index', loop_idx)
+                raw_item_title = item.get('title', f'Item_{orig_idx}')
+                safe_item_title = clean_filename(raw_item_title) or f"Item_{orig_idx}"
+                out_tmpl = os.path.join(playlist_folder, f"{orig_idx:02d} - {safe_item_title}.%(ext)s")
+
+                def make_hook(curr_i, tot_i, title_short):
+                    def hook(d):
+                        prefix = f"[{curr_i}/{tot_i}] "
+                        if d['status'] == 'downloading':
+                            total = d.get('total_bytes') or d.get('total_bytes_estimate') or 0
+                            downloaded = d.get('downloaded_bytes', 0)
+                            if total > 0:
+                                item_pct = round((downloaded / total) * 100, 1)
+                            else:
+                                pct_str = re.sub(r'\x1b\[[0-9;]*m', '', d.get('_percent_str', '0%')).replace('%', '').strip()
+                                try:
+                                    item_pct = float(pct_str)
+                                except:
+                                    item_pct = 0.0
+                            overall_pct = round(((curr_i - 1) + (item_pct / 100.0)) / max(tot_i, 1) * 100, 1)
+                            speed = re.sub(r'\x1b\[[0-9;]*m', '', d.get('_speed_str', '')).strip()
+                            tasks[task_id]['percent'] = overall_pct
+                            tasks[task_id]['status_text'] = f"{prefix}{title_short[:25]}... : {item_pct}% {f'({speed})' if speed else ''}"
+                        elif d['status'] == 'finished':
+                            tasks[task_id]['status_text'] = f"{prefix}കൺവെർട്ട് ചെയ്യുന്നു ({fmt.upper()})..."
+                    return hook
+
+                if mode == 'audio':
+                    ydl_opts = {
+                        'format': 'bestaudio/best',
+                        'outtmpl': out_tmpl,
+                        'noplaylist': True,
+                        'ignoreerrors': True,
+                        'progress_hooks': [make_hook(loop_idx, total_items, safe_item_title)],
+                        'postprocessors': [{
+                            'key': 'FFmpegExtractAudio',
+                            'preferredcodec': fmt,
+                            'preferredquality': '320' if fmt == 'mp3' else '0',
+                        }],
+                        'quiet': True
+                    }
+                else:
+                    height = quality.replace('p', '')
+                    f_str = f"bestvideo[height<={height}]+bestaudio/best[height<={height}]/best" if height.isdigit() else "bestvideo+bestaudio/best"
+                    ydl_opts = {
+                        'format': f_str,
+                        'outtmpl': out_tmpl,
+                        'noplaylist': True,
+                        'ignoreerrors': True,
+                        'merge_output_format': fmt,
+                        'progress_hooks': [make_hook(loop_idx, total_items, safe_item_title)],
+                        'quiet': True
+                    }
+
+                with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                    ydl.download([item_url])
+
+            zip_filename = f"{p_title}.zip"
+            zip_path = os.path.join(task_dir, zip_filename)
+            tasks[task_id]['status_text'] = "Chrome ഡൗൺലോഡിനായി ZIP തയ്യാറാക്കുന്നു..."
+            with zipfile.ZipFile(zip_path, 'w', zipfile.ZIP_STORED) as zf:
+                for root, _, files in os.walk(playlist_folder):
+                    for file in sorted(files):
+                        zf.write(os.path.join(root, file), arcname=file)
+            shutil.rmtree(playlist_folder, ignore_errors=True)
+            final_file = zip_path
+            final_name = zip_filename
+
+        else:
+            with yt_dlp.YoutubeDL({'quiet': True, 'no_warnings': True, 'noplaylist': True}) as ydl:
+                info = ydl.extract_info(url, download=False)
+                raw_title = info.get('title') or info.get('description') or ''
+                safe_name = clean_filename(raw_title)
+                if not safe_name or safe_name.lower() in ['video by', 'instagram', 'post', 'reel']:
+                    upload_date = info.get('upload_date')
+                    if upload_date and len(upload_date) == 8:
+                        safe_name = f"KLM_{upload_date[:4]}-{upload_date[4:6]}-{upload_date[6:]}"
+                    else:
+                        safe_name = datetime.now().strftime("KLM_%Y-%m-%d_%H-%M-%S")
+
+            out_tmpl = os.path.join(task_dir, f"{safe_name}.%(ext)s")
+
+            def single_hook(d):
+                if d['status'] == 'downloading':
+                    total = d.get('total_bytes') or d.get('total_bytes_estimate') or 0
+                    downloaded = d.get('downloaded_bytes', 0)
+                    if total > 0:
+                        pct = round((downloaded / total) * 100, 1)
+                    else:
+                        pct_str = re.sub(r'\x1b\[[0-9;]*m', '', d.get('_percent_str', '0%')).replace('%', '').strip()
+                        try:
+                            pct = float(pct_str)
+                        except:
+                            pct = 0.0
+                    speed = re.sub(r'\x1b\[[0-9;]*m', '', d.get('_speed_str', '')).strip()
+                    tasks[task_id]['percent'] = pct
+                    tasks[task_id]['status_text'] = f"തയ്യാറാക്കുന്നു: {pct}% {f'({speed})' if speed else ''}"
+                elif d['status'] == 'finished':
+                    tasks[task_id]['percent'] = 99.0
+                    tasks[task_id]['status_text'] = f"കൺവെർട്ട് / മെർജ് ചെയ്യുന്നു ({fmt.upper()})..."
+
+            if mode == 'audio':
+                ydl_opts = {
+                    'format': 'bestaudio/best',
+                    'outtmpl': out_tmpl,
+                    'noplaylist': True,
+                    'progress_hooks': [single_hook],
+                    'postprocessors': [{
+                        'key': 'FFmpegExtractAudio',
+                        'preferredcodec': fmt,
+                        'preferredquality': '320' if fmt == 'mp3' else '0',
+                    }],
+                    'quiet': True
+                }
+            else:
+                height = quality.replace('p', '')
+                f_str = f"bestvideo[height<={height}]+bestaudio/best[height<={height}]/best" if height.isdigit() else "bestvideo+bestaudio/best"
+                ydl_opts = {
+                    'format': f_str,
+                    'outtmpl': out_tmpl,
+                    'noplaylist': True,
+                    'merge_output_format': fmt,
+                    'progress_hooks': [single_hook],
+                    'quiet': True
+                }
+
+            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                ydl.download([url])
+
+            matches = glob.glob(os.path.join(task_dir, "*"))
+            if not matches:
+                tasks[task_id]['state'] = 'error'
+                tasks[task_id]['error'] = 'ഫയൽ തയ്യാറാക്കാൻ സാധിച്ചില്ല'
+                return
+            final_file = matches[0]
+            final_name = os.path.basename(final_file)
+
+        tasks[task_id]['file_path'] = final_file
+        tasks[task_id]['filename'] = final_name
+        tasks[task_id]['percent'] = 100.0
+        tasks[task_id]['state'] = 'done'
+
+    except Exception as e:
+        shutil.rmtree(task_dir, ignore_errors=True)
+        tasks[task_id]['state'] = 'error'
+        tasks[task_id]['error'] = str(e)
+
+@app.route('/api/download', methods=['POST'])
+def start_download_route():
+    data = request.json
+    url = data.get('url')
+    mode = data.get('mode')
+    fmt = data.get('format')
+    quality = data.get('quality', 'best')
+    download_playlist = bool(data.get('playlist', False))
+    selected_items = data.get('selected_items', [])
+    playlist_title = data.get('playlist_title', '')
+    is_photo_post = bool(data.get('is_photo_post', False))
+
+    task_id = str(uuid.uuid4())
+    tasks[task_id] = {
+        'state': 'running',
+        'percent': 0.0,
+        'status_text': 'ഡൗൺലോഡ് ആരംഭിക്കുന്നു...',
+        'filename': '',
+        'file_path': '',
+        'error': ''
+    }
+    thread = threading.Thread(
+        target=run_download_task,
+        args=(task_id, url, mode, fmt, quality, download_playlist, selected_items, playlist_title, is_photo_post)
+    )
+    thread.start()
+    return jsonify({'task_id': task_id})
+
+@app.route('/api/progress/<task_id>', methods=['GET'])
+def get_progress(task_id):
+    task = tasks.get(task_id)
+    if not task:
+        return jsonify({'state': 'error', 'error': 'ടാസ്ക് കണ്ടെത്താനായില്ല'}), 404
+    return jsonify({
+        'state': task['state'],
+        'percent': task['percent'],
+        'status_text': task['status_text'],
+        'filename': task['filename'],
+        'error': task['error']
+    })
+
+@app.route('/api/get_file/<task_id>', methods=['GET'])
+def serve_and_cleanup(task_id):
+    task = tasks.get(task_id)
+    if not task or not os.path.exists(task.get('file_path', '')):
+        return "File not found or already downloaded", 404
+
+    file_path = task['file_path']
+    filename = task['filename']
+    task_dir = os.path.dirname(file_path)
+
+    @after_this_request
+    def cleanup(response):
+        def delayed_delete():
+            import time
+            time.sleep(3)
+            shutil.rmtree(task_dir, ignore_errors=True)
+            tasks.pop(task_id, None)
+        threading.Thread(target=delayed_delete, daemon=True).start()
+        return response
+
+    return send_file(file_path, as_attachment=True, download_name=filename)
+
+if __name__ == '__main__':
+    app.run(host='0.0.0.0', port=5000)
+EOF
+
+cat << 'EOF' > templates/index.html
+<!DOCTYPE html>
+<html lang="ml">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>കെഎൽഎം മീഡിയ ഡൗൺലോഡർ</title>
+<style>
+  body { background: #0a0a0f; color: #f1f5f9; font-family: system-ui, sans-serif; margin: 0; padding: 16px; display: flex; justify-content: center; }
+  .card { width: 100%; max-width: 480px; background: #13131f; border: 1px solid #2e1065; border-radius: 16px; padding: 20px; box-shadow: 0 0 25px rgba(139, 92, 246, 0.15); }
+  h1 { font-size: 1.4rem; text-align: center; background: linear-gradient(90deg, #a855f7, #38bdf8); -webkit-background-clip: text; -webkit-text-fill-color: transparent; margin-top: 0; }
+  input[type="text"], select, button { width: 100%; padding: 12px; margin-top: 10px; border-radius: 10px; border: 1px solid #334155; background: #1e1e2e; color: #fff; font-size: 1rem; box-sizing: border-box; }
+  button { background: linear-gradient(90deg, #7c3aed, #2563eb); border: none; font-weight: bold; cursor: pointer; margin-top: 14px; }
+  button:disabled { opacity: 0.5; }
+  .tabs { display: flex; gap: 10px; margin-top: 14px; }
+  .tab { flex: 1; padding: 10px; text-align: center; background: #1e1e2e; border-radius: 8px; cursor: pointer; border: 1px solid #334155; }
+  .tab.active { border-color: #a855f7; background: #2e1065; font-weight: bold; }
+  .hidden { display: none !important; }
+  #status { margin-top: 12px; font-size: 0.92rem; color: #38bdf8; text-align: center; word-break: break-word; font-weight: 600; }
+  #thumb { width: 100%; border-radius: 10px; margin-top: 12px; display: none; max-height: 260px; object-fit: cover; }
+  .progress-wrap { width: 100%; background: #1e1e2e; border-radius: 10px; height: 14px; margin-top: 12px; overflow: hidden; border: 1px solid #334155; display: none; }
+  .progress-bar { height: 100%; width: 0%; background: linear-gradient(90deg, #a855f7, #38bdf8); transition: width 0.3s ease; }
+  .playlist-box { margin-top: 12px; padding: 12px; background: #1a162b; border: 1px solid #6d28d9; border-radius: 10px; display: none; flex-direction: column; gap: 10px; }
+  .chk-row { display: flex; align-items: center; gap: 10px; }
+  .chk-row input[type="checkbox"] { width: 20px; height: 20px; accent-color: #a855f7; cursor: pointer; flex-shrink: 0; }
+  .chk-row label { font-size: 0.92rem; cursor: pointer; flex: 1; color: #e9d5ff; }
+  .sel-actions { display: flex; gap: 8px; margin-top: 4px; }
+  .mini-btn { flex: 1; padding: 6px; margin-top: 0; font-size: 0.82rem; background: #2e1065; border: 1px solid #7c3aed; border-radius: 6px; }
+  .items-list { max-height: 230px; overflow-y: auto; background: #11111a; border: 1px solid #334155; border-radius: 8px; padding: 8px; display: flex; flex-direction: column; gap: 8px; }
+  .item-row { display: flex; align-items: flex-start; gap: 8px; padding-bottom: 6px; border-bottom: 1px solid #1e1e2e; }
+  .item-row:last-child { border-bottom: none; }
+  .item-row input[type="checkbox"] { width: 18px; height: 18px; accent-color: #38bdf8; margin-top: 2px; flex-shrink: 0; }
+  .item-row label { font-size: 0.86rem; color: #cbd5e1; cursor: pointer; line-height: 1.3; }
+  .photo-badge { background: #1e1b4b; border: 1px solid #818cf8; color: #c7d2fe; padding: 10px; border-radius: 8px; text-align: center; font-size: 0.9rem; margin-top: 10px; }
+</style>
+</head>
+<body>
+<div class="card">
+  <h1>കെഎൽഎം മീഡിയ ഡൗൺലോഡർ</h1>
+  <input type="text" id="url" placeholder="YouTube, Playlist, Instagram Post / Reel ലിങ്ക്...">
+  <button onclick="fetchInfo()" id="fetchBtn">ലിങ്ക് പരിശോധിക്കുക (Fetch Info)</button>
+  
+  <img id="thumb">
+  <p id="videoTitle" style="font-size:0.95rem; font-weight:600;"></p>
+
+  <div class="playlist-box" id="playlistBox">
+    <div class="chk-row">
+      <input type="checkbox" id="isPlaylist" onchange="togglePlaylistUI()">
+      <label for="isPlaylist" id="playlistLabel">പ്ലേലിസ്റ്റ് / Carousel ഡൗൺലോഡ് ചെയ്യുക</label>
+    </div>
+
+    <div id="playlistDetails" style="display:flex; flex-direction:column; gap:8px;">
+      <div class="sel-actions">
+        <button type="button" class="mini-btn" onclick="selectAllItems(true)">✅ എല്ലാം തിരഞ്ഞെടുക്കുക</button>
+        <button type="button" class="mini-btn" onclick="selectAllItems(false)">❌ എല്ലാം ഒഴിവാക്കുക</button>
+      </div>
+      <div class="items-list" id="itemsList"></div>
+    </div>
+  </div>
+
+  <div id="controls" class="hidden">
+    <div id="mediaFormatControls">
+      <div class="tabs">
+        <div class="tab active" id="tabVideo" onclick="setMode('video')">🎬 വീഡിയോ (Video)</div>
+        <div class="tab" id="tabAudio" onclick="setMode('audio')">🎵 ഓഡിയോ (Audio)</div>
+      </div>
+
+      <div id="videoOpts">
+        <select id="quality"></select>
+        <select id="vFormat">
+          <option value="mp4">MP4 (Standard High Quality)</option>
+          <option value="mkv">MKV (Lossless Container)</option>
+          <option value="webm">WEBM (VP9 / AV1 Original)</option>
+        </select>
+      </div>
+
+      <div id="audioOpts" class="hidden">
+        <select id="aFormat">
+          <option value="flac">FLAC (Lossless Studio Quality)</option>
+          <option value="wav">WAV (Uncompressed Audio)</option>
+          <option value="mp3">MP3 (320 kbps High Quality)</option>
+          <option value="aac">AAC (Advanced Audio)</option>
+          <option value="m4a">M4A (Apple / Native Audio)</option>
+        </select>
+      </div>
+    </div>
+
+    <div id="photoBadge" class="photo-badge hidden">
+      📸 Instagram ഫോട്ടോ / Carousel പോസ്റ്റ് (Original Quality)
+    </div>
+
+    <button onclick="startDownload()" id="dlBtn">⬇️ ഡൗൺലോഡ് ചെയ്യുക</button>
+  </div>
+
+  <div class="progress-wrap" id="progWrap">
+    <div class="progress-bar" id="progBar"></div>
+  </div>
+  <div id="status"></div>
+</div>
+
+<script>
+let currentMode = 'video';
+let pollTimer = null;
+let loadedPlaylistItems = [];
+let loadedPlaylistTitle = '';
+let isPhotoPost = false;
+
+function setMode(m) {
+  currentMode = m;
+  document.getElementById('tabVideo').classList.toggle('active', m === 'video');
+  document.getElementById('tabAudio').classList.toggle('active', m === 'audio');
+  document.getElementById('videoOpts').classList.toggle('hidden', m !== 'video');
+  document.getElementById('audioOpts').classList.toggle('hidden', m !== 'audio');
+}
+
+function togglePlaylistUI() {
+  const checked = document.getElementById('isPlaylist').checked;
+  document.getElementById('playlistDetails').style.display = checked ? 'flex' : 'none';
+}
+
+function selectAllItems(flag) {
+  document.querySelectorAll('.pl-item-chk').forEach(cb => cb.checked = flag);
+  updateSelectedCount();
+}
+
+function updateSelectedCount() {
+  const total = loadedPlaylistItems.length;
+  const checkedCount = document.querySelectorAll('.pl-item-chk:checked').length;
+  const labelPrefix = isPhotoPost ? '📸 Carousel ZIP ഡൗൺലോഡ്' : '📂 പ്ലേലിസ്റ്റ് ZIP ഡൗൺലോഡ്';
+  document.getElementById('playlistLabel').innerText = `${labelPrefix} (${checkedCount}/${total} തിരഞ്ഞെടുത്തു)`;
+}
+
+async function fetchInfo() {
+  const url = document.getElementById('url').value.trim();
+  if (!url) return alert('ദയവായി ഒരു ലിങ്ക് നൽകുക');
+  document.getElementById('status').innerText = 'സെർവറിൽ നിന്ന് വിവരങ്ങൾ ശേഖരിക്കുന്നു...';
+  document.getElementById('fetchBtn').disabled = true;
+  document.getElementById('progWrap').style.display = 'none';
+  document.getElementById('playlistBox').style.display = 'none';
+  document.getElementById('thumb').style.display = 'none';
+  document.getElementById('isPlaylist').checked = false;
+  loadedPlaylistItems = [];
+  isPhotoPost = false;
+
+  try {
+    const res = await fetch('/api/info', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({url})
+    });
+    const data = await res.json();
+    if (data.error) throw new Error(data.error);
+    
+    loadedPlaylistTitle = data.title;
+    isPhotoPost = Boolean(data.is_photo_post);
+    document.getElementById('videoTitle').innerText = data.title;
+    if (data.thumbnail) {
+      const img = document.getElementById('thumb');
+      img.src = data.thumbnail;
+      img.style.display = 'block';
+    }
+
+    if (isPhotoPost) {
+      document.getElementById('mediaFormatControls').classList.add('hidden');
+      document.getElementById('photoBadge').classList.remove('hidden');
+    } else {
+      document.getElementById('mediaFormatControls').classList.remove('hidden');
+      document.getElementById('photoBadge').classList.add('hidden');
+    }
+
+    if (data.is_playlist && data.playlist_items && data.playlist_items.length > 0) {
+      loadedPlaylistItems = data.playlist_items;
+      const listDiv = document.getElementById('itemsList');
+      listDiv.innerHTML = loadedPlaylistItems.map((item, i) => `
+        <div class="item-row">
+          <input type="checkbox" class="pl-item-chk" id="pl_chk_${i}" data-idx="${i}" checked onchange="updateSelectedCount()">
+          <label for="pl_chk_${i}"><b>${item.index}.</b> ${item.title}</label>
+        </div>
+      `).join('');
+      
+      document.getElementById('playlistBox').style.display = 'flex';
+      document.getElementById('isPlaylist').checked = true;
+      togglePlaylistUI();
+      updateSelectedCount();
+    }
+
+    const qSel = document.getElementById('quality');
+    qSel.innerHTML = data.resolutions.map(r => `<option value="${r}">${r} (Max Available)</option>`).join('');
+    document.getElementById('controls').classList.remove('hidden');
+    document.getElementById('status').innerText = 'തയ്യാറാണ്! ആവശ്യമുള്ളവ തിരഞ്ഞെടുത്ത് ഡൗൺലോഡ് ചെയ്യുക.';
+  } catch (e) {
+    document.getElementById('status').innerText = 'പിശക്: ' + e.message;
+  }
+  document.getElementById('fetchBtn').disabled = false;
+}
+
+async function startDownload() {
+  const url = document.getElementById('url').value.trim();
+  const format = currentMode === 'video' ? document.getElementById('vFormat').value : document.getElementById('aFormat').value;
+  const quality = document.getElementById('quality').value;
+  const playlist = document.getElementById('isPlaylist').checked;
+
+  let selected_items = [];
+  if (playlist) {
+    document.querySelectorAll('.pl-item-chk:checked').forEach(cb => {
+      const idx = parseInt(cb.getAttribute('data-idx'));
+      if (loadedPlaylistItems[idx]) selected_items.push(loadedPlaylistItems[idx]);
+    });
+    if (selected_items.length === 0) {
+      return alert('കുറഞ്ഞത് ഒരു ഫയൽ എങ്കിലും ടിക്ക് ചെയ്യുക!');
+    }
+  }
+  
+  document.getElementById('dlBtn').disabled = true;
+  document.getElementById('progWrap').style.display = 'block';
+  document.getElementById('progBar').style.width = '0%';
+  document.getElementById('status').innerText = '0% - ഡൗൺലോഡ് ആരംഭിക്കുന്നു...';
+
+  try {
+    const res = await fetch('/api/download', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({
+        url, mode: currentMode, format, quality,
+        playlist, selected_items, playlist_title: loadedPlaylistTitle,
+        is_photo_post: isPhotoPost
+      })
+    });
+    const data = await res.json();
+    if (!res.ok || !data.task_id) throw new Error(data.error || 'Failed to start');
+
+    const taskId = data.task_id;
+    if (pollTimer) clearInterval(pollTimer);
+
+    pollTimer = setInterval(async () => {
+      try {
+        const pRes = await fetch(`/api/progress/${taskId}`);
+        const pData = await pRes.json();
+
+        if (pData.state === 'running') {
+          document.getElementById('progBar').style.width = `${pData.percent}%`;
+          document.getElementById('status').innerText = pData.status_text;
+        } else if (pData.state === 'done') {
+          clearInterval(pollTimer);
+          document.getElementById('progBar').style.width = '100%';
+          document.getElementById('status').innerText = `⬇️ Chrome-ലേക്ക് ഡൗൺലോഡ് ആരംഭിച്ചു: ${pData.filename}`;
+          document.getElementById('dlBtn').disabled = false;
+
+          const a = document.createElement('a');
+          a.href = `/api/get_file/${taskId}`;
+          a.download = pData.filename;
+          document.body.appendChild(a);
+          a.click();
+          document.body.removeChild(a);
+        } else if (pData.state === 'error') {
+          clearInterval(pollTimer);
+          document.getElementById('status').innerText = 'പിശക്: ' + pData.error;
+          document.getElementById('dlBtn').disabled = false;
+        }
+      } catch (err) {}
+    }, 800);
+
+  } catch (e) {
+    document.getElementById('status').innerText = 'പിശക്: ' + e.message;
+    document.getElementById('dlBtn').disabled = false;
+  }
+}
+</script>
+</body>
+</html>
+EOF
+
+
+=========================================
+ഘട്ടം 3: സെർവർ സ്റ്റാർട്ട് ചെയ്യുക
+=========================================
+python app.py
+
+സെർവർ സ്റ്റാർട്ട് ആയ ശേഷം Chrome-ൽ http://127.0.0.1:5000 തുറക്കുക.
+അതേ വൈഫൈയിലുള്ള മറ്റ് ഫോണുകളിൽ http://192.168.x.x:5000 എന്ന ലിങ്ക് നൽകുക.
+
+
+=========================================
+പ്രധാന കമാൻഡുകൾ
+=========================================
+1. പതിവായി സെർവർ സ്റ്റാർട്ട് ചെയ്യാൻ:
+cd ~/klm-downloader && python app.py
+
+2. YouTube ഡൗൺലോഡ് എറർ വന്നാൽ yt-dlp അപ്‌ഡേറ്റ് ചെയ്യാൻ:
+pip install -U yt-dlp
